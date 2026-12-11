@@ -11,6 +11,9 @@ use ratatui::{
     widgets::Paragraph,
 };
 
+use std::cmp::Reverse;
+use std::io::stderr;
+use std::thread::sleep;
 use std::time::Duration;
 
 use crate::errors::NvTopError;
@@ -90,9 +93,9 @@ pub fn run(
     hook_pid: Option<u32>,
 ) -> anyhow::Result<(), errors::NvTopError> {
     crossterm::terminal::enable_raw_mode()?;
-    crossterm::execute!(std::io::stderr(), crossterm::terminal::EnterAlternateScreen)?;
+    crossterm::execute!(stderr(), crossterm::terminal::EnterAlternateScreen)?;
 
-    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stderr()))?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stderr()))?;
     lh.debug("crossterm initialisation successful");
 
     let mut gpu_list = crate::gpu::try_init_gpus(&nvml, lh)?;
@@ -103,7 +106,6 @@ pub fn run(
         .iter()
         .any(|gpu| gpu.inner.num_fans().unwrap_or(0) != 0);
 
-    // State variables for process view
     let mut show_process_view: bool = true;
     let mut fuzzy_search_active: bool = false;
     let mut fuzzy_search_input: String = String::new();
@@ -111,7 +113,6 @@ pub fn run(
     let mut sort_by: ProcessSortBy = ProcessSortBy::Memory;
     let mut sort_reverse: bool = true;
 
-    // State for process selection
     let mut selected_process_pid: Option<u32> = hook_pid;
     let mut process_selection_enabled: bool = hook_pid.is_some();
     let mut highlighted_process_index: usize = 0;
@@ -159,7 +160,6 @@ pub fn run(
                     ])
                     .split(f.area());
 
-                // Tab bar: Master + per-GPU tabs
                 let tab_titles: Vec<String> = std::iter::once("Master".to_string())
                     .chain(gpu_list.iter().map(|gpu| format!("[{}] {}", gpu.index, gpu.name)))
                     .collect();
@@ -173,7 +173,6 @@ pub fn run(
                     layout[0],
                 );
 
-                // Footer
                 let footer = match active_tab {
                     ActiveTab::Master => {
                         Paragraph::new("q to quit, ←/→ or Tab to switch tabs, p to rescan devices")
@@ -201,7 +200,6 @@ pub fn run(
                     draw_master_view(f, mid_area, &gpu_list, have_fans);
                 }
                 ActiveTab::Master => {
-                    // Single GPU: Master == Gpu(0), just render normally
                     draw_single_gpu_view(
                         f,
                         mid_area,
@@ -239,7 +237,6 @@ pub fn run(
                 }
             }
 
-            // Fuzzy search overlay
             if fuzzy_search_active {
                 let search_text = format!("{}_", fuzzy_search_input);
                 let block = Block::default()
@@ -264,34 +261,33 @@ pub fn run(
             }
         })?;
 
+        let mut sleep_needed = true;
         if crossterm::event::poll(std::time::Duration::from_millis(250))?
             && let crossterm::event::Event::Key(key) = crossterm::event::read()?
             && key.kind == crossterm::event::KeyEventKind::Press
         {
-            // Tab navigation (works in all views, but only meaningful when multi-GPU)
-            if gpu_list.len() > 1 {
-                match key.code {
+            if gpu_list.len() > 1
+                && match key.code {
                     KeyCode::Tab => {
                         active_tab = active_tab.next(gpu_list.len());
-                        continue;
+                        true
                     }
-                    KeyCode::Right => {
-                        if !fuzzy_search_active {
-                            active_tab = active_tab.next(gpu_list.len());
 
-                            continue;
-                        }
+                    KeyCode::Right if !fuzzy_search_active => {
+                        active_tab = active_tab.next(gpu_list.len());
+                        true
                     }
+
                     KeyCode::Left if !fuzzy_search_active => {
                         active_tab = active_tab.prev(gpu_list.len());
-                        continue;
+                        true
                     }
-                    _ => {}
-                }
-            }
 
-            // In Master view, only handle q and p
-            if active_tab == ActiveTab::Master && gpu_list.len() > 1 {
+                    _ => false,
+                }
+            {
+                sleep_needed = false;
+            } else if active_tab == ActiveTab::Master && gpu_list.len() > 1 {
                 match key.code {
                     KeyCode::Char('q') => break,
                     #[cfg(target_os = "linux")]
@@ -300,86 +296,100 @@ pub fn run(
                     }
                     _ => {}
                 }
-                std::thread::sleep(delay);
-                continue;
-            }
 
-            match key.code {
-                KeyCode::Char('q') => break,
-                KeyCode::Esc => {
-                    if fuzzy_search_active {
-                        fuzzy_search_active = false;
+                sleep(delay);
+                sleep_needed = false;
+            } else {
+                match key.code {
+                    KeyCode::Char('q') => break,
+                    KeyCode::Esc => {
+                        if fuzzy_search_active {
+                            fuzzy_search_active = false;
+                            fuzzy_search_input.clear();
+                        } else if show_process_view {
+                            show_process_view = false;
+                        }
+                    }
+
+                    KeyCode::Char('f' | '/') if !fuzzy_search_active => {
+                        show_process_view = true;
+                        fuzzy_search_active = true;
+
                         fuzzy_search_input.clear();
-                    } else if show_process_view {
-                        show_process_view = false;
                     }
-                }
-                KeyCode::Char('f' | '/') if !fuzzy_search_active => {
-                    show_process_view = true;
-                    fuzzy_search_active = true;
 
-                    fuzzy_search_input.clear();
-                }
-                KeyCode::Char(c) if fuzzy_search_active => {
-                    fuzzy_search_input.push(c);
-                }
-                KeyCode::Backspace if fuzzy_search_active => {
-                    fuzzy_search_input.pop();
-                }
-                KeyCode::Enter if fuzzy_search_active => {
-                    fuzzy_search_active = false;
-                }
-                KeyCode::Char('s') => {
-                    sort_by = match sort_by {
-                        ProcessSortBy::Memory => ProcessSortBy::Name,
-                        ProcessSortBy::Name => ProcessSortBy::Pid,
-                        ProcessSortBy::Pid => ProcessSortBy::Memory,
-                    };
-                }
-                KeyCode::Char('r') => {
-                    sort_reverse = !sort_reverse;
-                }
-                KeyCode::Char('p') if show_process_view && !fuzzy_search_active => {
-                    process_selection_enabled = !process_selection_enabled;
-                    if !process_selection_enabled {
-                        selected_process_pid = None;
+                    KeyCode::Char(c) if fuzzy_search_active => {
+                        fuzzy_search_input.push(c);
                     }
-                }
-                KeyCode::Char(' ') if process_selection_enabled && show_process_view => {
-                    if let ActiveTab::Gpu(idx) = active_tab
-                        && idx < gpu_list.len()
-                        && let Ok(processes) = get_gpu_processes(&gpu_list[idx])
-                        && highlighted_process_index < processes.len()
-                        && let Some(proc) = processes.get(highlighted_process_index)
-                    {
-                        selected_process_pid = Some(proc.pid);
-                        process_selection_enabled = false;
+
+                    KeyCode::Backspace if fuzzy_search_active => {
+                        fuzzy_search_input.pop();
                     }
-                }
-                KeyCode::Up if process_selection_enabled && show_process_view => {
-                    highlighted_process_index = highlighted_process_index.saturating_sub(1);
-                }
-                KeyCode::Down if process_selection_enabled && show_process_view => {
-                    if let ActiveTab::Gpu(idx) = active_tab
-                        && idx < gpu_list.len()
-                        && let Ok(processes) = get_gpu_processes(&gpu_list[idx])
-                        && highlighted_process_index < processes.len().saturating_sub(1)
-                    {
-                        highlighted_process_index += 1;
+
+                    KeyCode::Enter if fuzzy_search_active => {
+                        fuzzy_search_active = false;
                     }
+
+                    KeyCode::Char('s') => {
+                        sort_by = match sort_by {
+                            ProcessSortBy::Memory => ProcessSortBy::Name,
+                            ProcessSortBy::Name => ProcessSortBy::Pid,
+                            ProcessSortBy::Pid => ProcessSortBy::Memory,
+                        };
+                    }
+
+                    KeyCode::Char('r') => {
+                        sort_reverse = !sort_reverse;
+                    }
+
+                    KeyCode::Char('p') if show_process_view && !fuzzy_search_active => {
+                        process_selection_enabled = !process_selection_enabled;
+                        if !process_selection_enabled {
+                            selected_process_pid = None;
+                        }
+                    }
+
+                    KeyCode::Char(' ') if process_selection_enabled && show_process_view => {
+                        if let ActiveTab::Gpu(idx) = active_tab
+                            && idx < gpu_list.len()
+                            && let Ok(processes) = get_gpu_processes(&gpu_list[idx])
+                            && highlighted_process_index < processes.len()
+                            && let Some(proc) = processes.get(highlighted_process_index)
+                        {
+                            selected_process_pid = Some(proc.pid);
+                            process_selection_enabled = false;
+                        }
+                    }
+
+                    KeyCode::Up if process_selection_enabled && show_process_view => {
+                        highlighted_process_index = highlighted_process_index.saturating_sub(1);
+                    }
+
+                    KeyCode::Down if process_selection_enabled && show_process_view => {
+                        if let ActiveTab::Gpu(idx) = active_tab
+                            && idx < gpu_list.len()
+                            && let Ok(processes) = get_gpu_processes(&gpu_list[idx])
+                            && highlighted_process_index < processes.len().saturating_sub(1)
+                        {
+                            highlighted_process_index += 1;
+                        }
+                    }
+
+                    #[cfg(target_os = "linux")]
+                    KeyCode::Char('m') => {
+                        rescan_gpus(&nvml, &mut gpu_list, &mut active_tab, &mut have_fans, lh)?;
+                    }
+                    _ => {}
                 }
-                #[cfg(target_os = "linux")]
-                KeyCode::Char('m') => {
-                    rescan_gpus(&nvml, &mut gpu_list, &mut active_tab, &mut have_fans, lh)?;
-                }
-                _ => {}
             }
         }
 
-        std::thread::sleep(delay);
+        if sleep_needed {
+            sleep(delay);
+        }
     }
 
-    crossterm::execute!(std::io::stderr(), crossterm::terminal::LeaveAlternateScreen)?;
+    crossterm::execute!(stderr(), crossterm::terminal::LeaveAlternateScreen)?;
     crossterm::terminal::disable_raw_mode()?;
 
     Ok(())
@@ -441,12 +451,18 @@ fn draw_master_view(f: &mut Frame<'_>, area: Rect, gpu_list: &[GpuInfo<'_>], hav
 
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints(vec![Constraint::Percentage(100 / n as u16); n])
+        .constraints(vec![
+            Constraint::Percentage(
+                100 / u16::try_from(n).unwrap_or(u16::MAX)
+            );
+            n
+        ])
         .split(inner);
 
-    for (i, gpu) in gpu_list.iter().enumerate() {
-        draw_gpu_row(f, rows[i], gpu, have_fans);
-    }
+    gpu_list
+        .iter()
+        .enumerate()
+        .for_each(|(i, gpu)| draw_gpu_row(f, rows[i], gpu, have_fans));
 }
 
 /// Render a single GPU's key metrics in a compact horizontal strip for the Master view.
@@ -458,11 +474,11 @@ fn draw_gpu_row(f: &mut Frame<'_>, area: Rect, gpu: &GpuInfo<'_>, have_fans: boo
         .constraints(constraints)
         .split(area);
 
-    // Col 0: Card info (compact)
     let compute_cap = match gpu.inner.cuda_compute_capability() {
         Ok(cap) => format!("{}.{}", cap.major, cap.minor),
         Err(_) => "N/A".into(),
     };
+
     let card_text = format!(
         "[{}] {}\nDrv:{} CC:{}\n{}",
         gpu.index,
@@ -476,8 +492,10 @@ fn draw_gpu_row(f: &mut Frame<'_>, area: Rect, gpu: &GpuInfo<'_>, have_fans: boo
         chunks[0],
     );
 
-    // Col 1: Core utilisation
-    let percent = gpu.inner.utilization_rates().map_or(0, |ur| ur.gpu as u16);
+    let percent = gpu
+        .inner
+        .utilization_rates()
+        .map_or(0, |ur| u16::try_from(ur.gpu).unwrap_or(u16::MAX));
     f.render_widget(
         Gauge::default()
             .block(Block::default().borders(Borders::ALL).title("Util"))
@@ -491,7 +509,6 @@ fn draw_gpu_row(f: &mut Frame<'_>, area: Rect, gpu: &GpuInfo<'_>, have_fans: boo
         chunks[1],
     );
 
-    // Col 2: Core clock
     let clk = gpu
         .inner
         .clock(Clock::Graphics, ClockId::Current)
@@ -506,7 +523,6 @@ fn draw_gpu_row(f: &mut Frame<'_>, area: Rect, gpu: &GpuInfo<'_>, have_fans: boo
         chunks[2],
     );
 
-    // Col 3: Memory
     let mem_info = gpu.inner.memory_info().unwrap_or(MemoryInfo {
         free: 0,
         total: 0,
@@ -527,7 +543,6 @@ fn draw_gpu_row(f: &mut Frame<'_>, area: Rect, gpu: &GpuInfo<'_>, have_fans: boo
         chunks[3],
     );
 
-    // Col 4: Temp
     let temp = gpu.inner.temperature(TemperatureSensor::Gpu).unwrap_or(0);
     let temp_ratio = (temp as f64 / 100.0).clamp(0.0, 1.0);
     f.render_widget(
@@ -539,19 +554,19 @@ fn draw_gpu_row(f: &mut Frame<'_>, area: Rect, gpu: &GpuInfo<'_>, have_fans: boo
         chunks[4],
     );
 
-    // Col 5: Fan (if applicable)
     if have_fans {
         let nfans = gpu.inner.num_fans().unwrap_or(0);
         let fan_pct = if nfans > 0 {
-            let avg = (0..nfans as usize)
-                .flat_map(|v| gpu.inner.fan_speed(v as u32))
-                .map(|u| u as f64)
+            let avg = (0..nfans)
+                .flat_map(|v| gpu.inner.fan_speed(v))
+                .map(f64::from)
                 .sum::<f64>()
-                / nfans as f64;
+                / f64::from(nfans);
             (avg / 100.0).clamp(0.0, 1.0)
         } else {
             0.0
         };
+
         f.render_widget(
             Gauge::default()
                 .block(Block::default().borders(Borders::ALL).title("Fan"))
@@ -601,11 +616,9 @@ fn draw_single_gpu_view(
         .margin(1)
         .split(f.area());
 
-    // Top: Card info
     let top_chunk = main_layout[0];
     f.render_widget(draw_driver_info(gpu), top_chunk);
 
-    // Middle: metrics
     let middle_area = main_layout[1];
     let middle_chunks = Layout::default()
         .direction(Direction::Horizontal)
@@ -617,7 +630,9 @@ fn draw_single_gpu_view(
         .split(middle_chunks[0]);
 
     f.render_widget(draw_core_utilisation(gpu), left_middle[0]);
-    f.render_widget(draw_core_clock(gpu).unwrap(), left_middle[1]);
+    if let Ok(clock) = draw_core_clock(gpu) {
+        f.render_widget(clock, left_middle[1]);
+    }
 
     let right_middle = Layout::default()
         .constraints([
@@ -633,7 +648,6 @@ fn draw_single_gpu_view(
         f.render_widget(draw_fan_speed(gpu), right_middle[2]);
     }
 
-    // Bottom: processes
     let process_widget = draw_misc_with_processes(
         gpu,
         state.search_input,
@@ -785,14 +799,12 @@ fn draw_misc_with_processes<'d>(
                 for proc in raw_processes {
                     let name_score = fuzzy_score(&proc.name, search_term);
                     let pid_score = fuzzy_score(&proc.pid.to_string(), search_term);
-                    let max_score = name_score.max(pid_score);
-
-                    if max_score > 0 {
-                        scored_processes.push((proc, max_score));
+                    if name_score.max(pid_score) > 0 {
+                        scored_processes.push((proc, name_score.max(pid_score)));
                     }
                 }
 
-                scored_processes.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
+                scored_processes.sort_by_key(|(_, score)| Reverse(*score));
                 scored_processes.into_iter().map(|(proc, _)| proc).collect()
             } else {
                 raw_processes
@@ -809,8 +821,7 @@ fn draw_misc_with_processes<'d>(
                     match sort_by {
                         ProcessSortBy::Memory => {
                             if sort_reverse {
-                                processes
-                                    .sort_by_key(|process| std::cmp::Reverse(process.used_memory));
+                                processes.sort_by_key(|process| Reverse(process.used_memory));
                             } else {
                                 processes.sort_by_key(|a| a.used_memory);
                             }
@@ -828,7 +839,7 @@ fn draw_misc_with_processes<'d>(
                         }
                         ProcessSortBy::Pid => {
                             if sort_reverse {
-                                processes.sort_by_key(|process| std::cmp::Reverse(process.pid));
+                                processes.sort_by_key(|process| Reverse(process.pid));
                             } else {
                                 processes.sort_by_key(|a| a.pid);
                             }
@@ -891,7 +902,7 @@ fn draw_misc_with_processes<'d>(
 
 fn draw_core_utilisation<'d>(gpu: &GpuInfo<'d>) -> Gauge<'d> {
     let utilisation_rates = gpu.inner.utilization_rates();
-    let percent = utilisation_rates.map_or(0, |ur| ur.gpu as u16);
+    let percent = utilisation_rates.map_or(0, |ur| u16::try_from(ur.gpu).unwrap_or(u16::MAX));
 
     let spanned_label = Span::styled(
         format!("{}%", percent),
@@ -988,6 +999,7 @@ fn fuzzy_score(text: &str, pattern: &str) -> i32 {
         } else {
             consecutive_bonus = 0;
         }
+
         text_idx += 1;
     }
 

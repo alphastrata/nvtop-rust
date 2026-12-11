@@ -92,12 +92,13 @@ impl LoggingHandle {
     }
 
     fn write_to_log(log_path: &Path, msg: &str) {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path).unwrap_or_else(|_| panic!("Unable to create {}.\nAs a result of this we cannot write logs. So the app will crash.", log_path.display()));
+        let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) else {
+            eprintln!("Unable to create {}", log_path.display());
+            return;
+        };
 
-        file.write_all(msg.as_bytes())
-            .expect("Unable to write log to file -- We chose to exit the app when this happens.");
+        if let Err(e) = file.write_all(msg.as_bytes()) {
+            eprintln!("Unable to write log to file: {e}");
+        }
     }
 }

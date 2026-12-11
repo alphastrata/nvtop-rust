@@ -53,29 +53,19 @@ impl<'d> GpuInfo<'d> {
             cuda_version / 1000.0
         );
 
-        // Fetch both current negotiated and max capable PCIe speeds
         let pcie_link = match (device.pcie_link_speed(), device.max_pcie_link_speed()) {
             (Ok(current), Ok(max)) => {
-                let pci_gen = match current {
-                    2500 => "Gen1",
-                    5000 => "Gen2",
-                    8000 => "Gen3",
-                    16000 => "Gen4",
-                    32000 => "Gen5",
-                    _ => "Unknown",
-                };
-                let max_gen = match max.as_integer() {
-                    Some(2500) | None => "N/A",
-                    Some(5000) => "Gen2",
-                    Some(8000) => "Gen3",
-                    Some(16000) => "Gen4",
-                    Some(32000) => "Gen5",
-                    _ => "?",
-                };
-                if pci_gen != max_gen && max_gen != "N/A" && max_gen != "?" {
-                    format!("⚠️ {} / {} MT/s (Max: {})", pci_gen, current, max_gen)
+                if pci_current_label(current) != pci_gen_label(max.as_integer())
+                    && !matches!(pci_gen_label(max.as_integer()), "N/A" | "?")
+                {
+                    format!(
+                        "⚠️ {} / {} MT/s (Max: {})",
+                        pci_current_label(current),
+                        current,
+                        pci_gen_label(max.as_integer())
+                    )
                 } else {
-                    format!("{} / {} MT/s", pci_gen, current)
+                    format!("{} / {} MT/s", pci_current_label(current), current)
                 }
             }
             _ => "N/A".into(),
@@ -83,8 +73,7 @@ impl<'d> GpuInfo<'d> {
 
         let arch = device
             .architecture()
-            .map(|a| format!("{:?}", a))
-            .unwrap_or_default();
+            .map_or_else(|_| String::default(), |a| format!("{a:?}"));
 
         Ok(GpuInfo {
             max_memory_clock: device.max_clock_info(Clock::Memory)?,
@@ -112,8 +101,8 @@ impl<'d> Deref for GpuInfo<'d> {
 
 impl fmt::Display for GpuInfo<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let meminfo = self.inner.memory_info().unwrap();
-        let utilisation = self.inner.utilization_rates().unwrap();
+        let meminfo = self.inner.memory_info().map_err(|_| fmt::Error)?;
+        let utilisation = self.inner.utilization_rates().map_err(|_| fmt::Error)?;
         writeln!(f, "Brand: {:?}", self.inner.brand())?;
         writeln!(f, "core: {:?}%", utilisation.gpu)?;
         writeln!(f, "mem_used: {:?}", meminfo.used as f64 / 1_073_741_824.0)?;
@@ -141,14 +130,38 @@ impl fmt::Display for GpuInfo<'_> {
                             .unwrap_or_default()
                     }
                     Err(err) => {
-                        let _ = format!(
+                        drop(format!(
                             "clock_type={:?}\t\tclock_id={:?} {}",
                             clock_type, clock_id, err,
-                        );
+                        ));
                     }
                 });
         });
         Ok(())
+    }
+}
+
+/// PCIe generation label for the current link speed in MT/s.
+fn pci_current_label(speed: u32) -> &'static str {
+    match speed {
+        2500 => "Gen1",
+        5000 => "Gen2",
+        8000 => "Gen3",
+        16000 => "Gen4",
+        32000 => "Gen5",
+        _ => "Unknown",
+    }
+}
+
+/// PCIe generation label for a link speed in MT/s.
+fn pci_gen_label(speed: Option<u32>) -> &'static str {
+    match speed {
+        Some(5000) => "Gen2",
+        Some(8000) => "Gen3",
+        Some(16000) => "Gen4",
+        Some(32000) => "Gen5",
+        Some(2500) | None => "N/A",
+        _ => "?",
     }
 }
 
@@ -157,9 +170,9 @@ pub fn try_init_gpus<'n>(
     lh: &LoggingHandle,
 ) -> Result<Vec<GpuInfo<'n>>, NvTopError> {
     let count = nvml.device_count()?;
-    let mut gpu_list = Vec::with_capacity(count as usize);
+    let mut gpu_list = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
 
-    for i in 0..count {
+    (0..count).try_for_each(|i| {
         match nvml.device_by_index(i) {
             Ok(dev) => {
                 let gpu = GpuInfo::from_device(i, dev)?;
@@ -173,16 +186,24 @@ pub fn try_init_gpus<'n>(
                 | NvmlError::GpuLost),
             ) => {
                 lh.error("Failed to init device [{i}]: {err}");
-                continue; // carry on
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(NvTopError::from(e)),
         }
-    }
+        Ok(())
+    })?;
 
     if gpu_list.is_empty() {
         Err(io::Error::new(ErrorKind::NotFound, "No compatible GPU detected").into())
     } else {
         Ok(gpu_list)
+    }
+}
+
+/// Bytes of GPU memory a process context holds.
+fn used_bytes(mem: &UsedGpuMemory) -> u64 {
+    match mem {
+        UsedGpuMemory::Used(bytes) => *bytes,
+        UsedGpuMemory::Unavailable => 0,
     }
 }
 
@@ -193,23 +214,20 @@ fn merge_process_contexts(
     is_graphics: bool,
 ) {
     for process in processes {
-        let memory_bytes = match process.used_gpu_memory {
-            UsedGpuMemory::Used(bytes) => bytes,
-            UsedGpuMemory::Unavailable => 0,
-        };
+        match gpu_processes.iter_mut().find(|p| p.pid == process.pid) {
+            Some(entry) => {
+                entry.used_memory += used_bytes(&process.used_gpu_memory);
+                entry.is_compute |= is_compute;
+                entry.is_graphics |= is_graphics;
+            }
 
-        if let Some(entry) = gpu_processes.iter_mut().find(|p| p.pid == process.pid) {
-            entry.used_memory += memory_bytes;
-            entry.is_compute |= is_compute;
-            entry.is_graphics |= is_graphics;
-        } else {
-            gpu_processes.push(GpuProcess {
+            None => gpu_processes.push(GpuProcess {
                 pid: process.pid,
-                used_memory: memory_bytes,
+                used_memory: used_bytes(&process.used_gpu_memory),
                 is_compute,
                 is_graphics,
                 name: String::new(),
-            });
+            }),
         }
     }
 }
@@ -234,7 +252,7 @@ pub fn get_gpu_processes(device: &Device) -> Result<Vec<GpuProcess>, NvmlError> 
         return Ok(gpu_processes);
     }
 
-    for proc_entry in &mut gpu_processes {
+    gpu_processes.iter_mut().for_each(|proc_entry| {
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
             .arg(format!(
@@ -248,10 +266,9 @@ pub fn get_gpu_processes(device: &Device) -> Result<Vec<GpuProcess>, NvmlError> 
                 proc_entry.name = name.trim().to_string();
             }
         } else {
-            // Fallback for systems where /proc is inaccessible
             proc_entry.name = format!("pid:{}", proc_entry.pid);
         }
-    }
+    });
 
     Ok(gpu_processes)
 }
@@ -302,7 +319,10 @@ mod tests {
         );
 
         let compute_only = processes.iter().find(|p| p.pid == 1).unwrap();
-        assert!(compute_only.is_compute && !compute_only.is_graphics);
+        assert!(
+            compute_only.is_compute && !compute_only.is_graphics,
+            "a compute-only context must not be flagged as graphics"
+        );
         assert_eq!(compute_only.used_memory, 100);
     }
 }

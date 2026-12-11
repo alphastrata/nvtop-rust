@@ -6,7 +6,7 @@ Usage:
     python scripts/fetch_telemetry.py --tcp 127.0.0.1:9990 --target 1000 -o telemetry_tcp.jsonl
 
     # File mode (daemon writing to file):
-    python scripts/fetch_telemetry.py --input /tmp/telemetry_raw.jsonl --target 1000 -o telemetry_1k.jsonl
+    python scripts/fetch_telemetry.py --input telemetry_raw.jsonl --target 1000 -o telemetry_1k.jsonl
 
 Author: Jer & Camuward (nvtop-rust)
 """
@@ -14,7 +14,6 @@ Author: Jer & Camuward (nvtop-rust)
 import argparse
 import json
 import socket
-import sys
 import time
 
 
@@ -49,10 +48,10 @@ def fetch_tcp(addr: str, target: int, out_path: str) -> None:
                         print(
                             f"[FETCHER] Accrued {collected}/{target} clean records..."
                         )
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    pass
+                except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                    print(f"[FETCHER] Skipping malformed line: {e}")
 
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as _e:
         pass
 
     finally:
@@ -70,27 +69,24 @@ def fetch_file(input_path: str, target: int, out_path: str) -> None:
         try:
             while collected < target:
                 line = f_in.readline()
+
                 if not line:
                     time.sleep(0.1)
                     f_in.seek(0, 2)
-                    continue
+                elif line := line.strip():
+                    try:
+                        data = json.loads(line)
+                        with open(out_path, "a") as f_out:
+                            f_out.write(json.dumps(data) + "\n")
+                        collected += 1
 
-                line = line.strip()
-                if not line:
-                    continue
-
-                try:
-                    data = json.loads(line)
-                    with open(out_path, "a") as f_out:
-                        f_out.write(json.dumps(data) + "\n")
-                    collected += 1
-                    if collected % 250 == 0:
-                        print(
-                            f"[FETCHER] Accrued {collected}/{target} clean records..."
-                        )
-                except json.JSONDecodeError:
-                    pass
-        except KeyboardInterrupt:
+                        if collected % 250 == 0:
+                            print(
+                                f"[FETCHER] Accrued {collected}/{target} clean records..."
+                            )
+                    except json.JSONDecodeError as e:
+                        print(f"[FETCHER] Skipping malformed line: {e}")
+        except KeyboardInterrupt as _e:
             pass
 
     print(f"[FETCHER] Done! Collected exactly {collected} entries into {out_path}")
@@ -126,13 +122,13 @@ def main() -> None:
         import os
 
         os.remove(args.output)
-    except FileNotFoundError:
+    except FileNotFoundError as _e:
         pass
 
     if args.tcp:
         fetch_tcp(args.tcp, args.target, args.output)
     else:
-        assert args.input is not None
+        assert args.input is not None, "--input is required unless --tcp is given"
         fetch_file(args.input, args.target, args.output)
 
 

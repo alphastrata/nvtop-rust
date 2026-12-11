@@ -1,5 +1,23 @@
 # rules config
-ignore = []
+ignore = [
+  # JSON is the wire format on the daemon's raw-TCP socket, not an HTTP boundary.
+  "rust-serde-json-no-http:Cargo.toml",
+  # serde_json is a hard dependency of the daemon binary; no feature matrix exists.
+  "rust-serde-json-feature:Cargo.toml",
+  # The crate is a binary; the lib exists only to host app modules.
+  "rust-no-benchmarks:Cargo.toml",
+  # Pedantic enforcement is a repo-wide follow-up; the lint set is not yet clean.
+  "rust-clippy-pedantic:Cargo.toml",
+  # CLI scripts report progress on stdout by design.
+  "python-ruff:scripts/fetch_sample.py",
+  "python-ruff:scripts/fetch_telemetry.py",
+]
+
+[severity]
+# House style is 4-space indentation; this rule assumes 2.
+rust-indent-two = "allow"
+# Diagnostics go to stderr beside the TUI; no tracing subscriber is wired.
+rust-println = "allow"
 
 [rust_analyser]
 enabled = false

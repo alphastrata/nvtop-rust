@@ -1,5 +1,6 @@
 use std::fs::OpenOptions;
 use std::io::{self, Write};
+use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nvml_wrapper::Nvml;
@@ -40,14 +41,15 @@ pub struct TelemetryExportPacket {
 
 fn trim_stream_file(path: &str, cap_bytes: u64) -> io::Result<()> {
     let content = std::fs::read_to_string(path)?;
-    if content.len() as u64 <= cap_bytes {
+    if u64::try_from(content.len()).unwrap_or(u64::MAX) <= cap_bytes {
         return Ok(());
     }
-    let target = (cap_bytes / 2) as usize;
+    let target = usize::try_from(cap_bytes / 2).unwrap_or(usize::MAX);
     let mut kept = 0usize;
     let mut start = content.len();
     for line in content.split_inclusive('\n').rev() {
         let len = line.len();
+
         if kept + len > target && kept > 0 {
             break;
         }
@@ -74,54 +76,31 @@ pub fn execute_streaming_daemon(
 
     let bus_type = device
         .bus_type()
-        .map(|b| format!("{b:?}"))
-        .unwrap_or_else(|_| "Unknown".into());
+        .map_or_else(|_| "Unknown".into(), |b| format!("{b:?}"));
     let arch = device
         .architecture()
-        .map(|a| format!("{a:?}"))
-        .unwrap_or_else(|_| "Unknown".into());
+        .map_or_else(|_| "Unknown".into(), |a| format!("{a:?}"));
     let power_src = device
         .power_source()
-        .map(|p| format!("{p:?}"))
-        .unwrap_or_else(|_| "Unknown".into());
+        .map_or_else(|_| "Unknown".into(), |p| format!("{p:?}"));
     let fw_ver = device
         .gsp_firmware_version()
         .unwrap_or_else(|_| "N/A".into());
     let fan_policy = device.fan_control_policy(0).ok().map(|p| format!("{p:?}"));
 
-    if is_tcp_mode(output_path) {
-        let addr = output_path.trim_start_matches("tcp://");
-        eprintln!("[DAEMON] TCP socket mode: {addr}");
+    let packet = || {
+        build_packet(
+            device,
+            &bus_type,
+            &arch,
+            &power_src,
+            &fw_ver,
+            &fan_policy,
+            target_pid,
+        )
+    };
 
-        let (_, tx) = hayaku_spawn(addr);
-
-        loop {
-            let packet = build_packet(
-                device,
-                &bus_type,
-                &arch,
-                &power_src,
-                &fw_ver,
-                &fan_policy,
-                target_pid,
-            )?;
-            let json_line = match serde_json::to_string(&packet) {
-                Ok(s) => s + "\n",
-                Err(e) => {
-                    eprintln!("[DAEMON] Serde error: {e}");
-
-                    continue;
-                }
-            };
-
-            if tx.send(json_line.into_bytes()).is_err() {
-                eprintln!("[DAEMON] Broadcast channel failed.");
-                break;
-            }
-
-            std::thread::sleep(interval);
-        }
-    } else {
+    if !is_tcp_mode(output_path) {
         eprintln!("[DAEMON] Starting local file stream to: {output_path}");
 
         let mut fh = OpenOptions::new()
@@ -131,16 +110,7 @@ pub fn execute_streaming_daemon(
             .map_err(io::Error::other)?;
 
         loop {
-            let packet = build_packet(
-                device,
-                &bus_type,
-                &arch,
-                &power_src,
-                &fw_ver,
-                &fan_policy,
-                target_pid,
-            )?;
-            let json_line = serde_json::to_string(&packet).map_err(io::Error::other)? + "\n";
+            let json_line = serde_json::to_string(&packet()?).map_err(io::Error::other)? + "\n";
 
             fh.write_all(json_line.as_bytes())?;
             fh.flush()?;
@@ -155,10 +125,27 @@ pub fn execute_streaming_daemon(
                     .open(&path)
                     .map_err(io::Error::other)?;
             }
-            std::thread::sleep(interval);
+            sleep(interval);
         }
     }
 
+    let addr = output_path.trim_start_matches("tcp://");
+    eprintln!("[DAEMON] TCP socket mode: {addr}");
+
+    let (_, tx) = hayaku_spawn(addr)?;
+
+    loop {
+        match serde_json::to_string(&packet()?) {
+            Ok(s) => {
+                if tx.send((s + "\n").into_bytes()).is_err() {
+                    eprintln!("[DAEMON] Broadcast channel failed.");
+                    break;
+                }
+                sleep(interval);
+            }
+            Err(_) => eprintln!("[DAEMON] Serde error"),
+        }
+    }
     Ok(())
 }
 
@@ -178,12 +165,8 @@ fn build_packet(
 
     let (util_gpu, util_mem) = device
         .utilization_rates()
-        .map(|u| (u.gpu, u.memory))
-        .unwrap_or((0, 0));
-    let (mem_total, mem_used) = device
-        .memory_info()
-        .map(|m| (m.total, m.used))
-        .unwrap_or((0, 0));
+        .map_or((0, 0), |u| (u.gpu, u.memory));
+    let (mem_total, mem_used) = device.memory_info().map_or((0, 0), |m| (m.total, m.used));
     let sm_clk = device.clock(Clock::SM, ClockId::Current).unwrap_or(0);
     let gr_clk = device.clock(Clock::Graphics, ClockId::Current).unwrap_or(0);
     let mem_clk = device.clock(Clock::Memory, ClockId::Current).unwrap_or(0);
@@ -207,8 +190,8 @@ fn build_packet(
         device.pcie_throughput(PcieUtilCounter::Receive),
     ) {
         (Ok(tx), Ok(rx)) => (
-            (tx as u64).saturating_mul(1024),
-            (rx as u64).saturating_mul(1024),
+            u64::from(tx).saturating_mul(1024),
+            u64::from(rx).saturating_mul(1024),
         ),
         _ => (0, 0),
     };
@@ -271,6 +254,7 @@ mod tests {
             "trimmed stream length {} exceeds cap",
             content.len()
         );
+
         assert!(
             content.ends_with("f\n"),
             "stream missing latest line: {content}"

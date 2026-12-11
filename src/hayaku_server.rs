@@ -5,14 +5,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-pub fn spawn(addr: &str) -> ((), Sender<Vec<u8>>) {
-    let listener = TcpListener::bind(addr).expect("[HAYAKU] Bind failed");
+pub fn spawn(addr: &str) -> std::io::Result<((), Sender<Vec<u8>>)> {
+    let listener = TcpListener::bind(addr)?;
     eprintln!("[HAYAKU] Listening on {}", addr);
 
     let clients = Arc::new(Mutex::new(Vec::with_capacity(8)));
     let clients_broad = clients.clone();
 
-    // Accept loop
     thread::spawn(move || {
         loop {
             match listener.accept() {
@@ -20,10 +19,15 @@ pub fn spawn(addr: &str) -> ((), Sender<Vec<u8>>) {
                     if let Err(e) = stream.set_write_timeout(Some(Duration::from_millis(50))) {
                         eprintln!("[HAYAKU] Set write timeout err: {e}");
                     }
-                    clients_broad
-                        .lock()
-                        .unwrap()
-                        .push(stream.try_clone().expect("Clone failed"));
+                    match stream.try_clone() {
+                        Ok(clone) => {
+                            clients_broad
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(clone);
+                        }
+                        Err(e) => eprintln!("[HAYAKU] Client clone failed: {e}"),
+                    }
                 }
                 Err(e) => {
                     if e.kind() != std::io::ErrorKind::WouldBlock {
@@ -39,10 +43,11 @@ pub fn spawn(addr: &str) -> ((), Sender<Vec<u8>>) {
     let (tx, rx) = flume::bounded::<Vec<u8>>(2048);
     let clients_bcast = clients.clone();
 
-    // Broadcast loop
     thread::spawn(move || {
         while let Ok(msg) = rx.recv() {
-            let mut guards = clients_bcast.lock().unwrap();
+            let mut guards = clients_bcast
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut idx = 0;
             while idx < guards.len() {
                 match (guards[idx].write_all(&msg), guards[idx].flush()) {
@@ -57,5 +62,5 @@ pub fn spawn(addr: &str) -> ((), Sender<Vec<u8>>) {
         }
     });
 
-    ((), tx)
+    Ok(((), tx))
 }

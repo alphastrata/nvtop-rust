@@ -14,10 +14,11 @@ fn main() -> Result<(), NvTopError> {
     }
 
     let nvml = Nvml::init()?;
-    lh.debug("Nvml base layer initialized successfully");
+    lh.debug("Nvml base layer initialised successfully");
 
     if cli_args.daemon {
         lh.info("Daemon operational flag detected. Launching hayaku pipeline stream...");
+
         daemon_processor::execute_streaming_daemon(
             &nvml,
             Duration::from_millis(cli_args.delay),

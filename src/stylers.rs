@@ -9,16 +9,11 @@ pub enum Severity {
 }
 
 impl Severity {
-    const COLORS: [(u8, u8, u8); 4] = [
-        (66, 84, 245),  // Blueish
-        (41, 211, 152), // Greenish
-        (217, 148, 30), // Orangeish
-        (212, 22, 8),   // Reddish
-    ];
+    const COLOURS: [(u8, u8, u8); 4] =
+        [(66, 84, 245), (41, 211, 152), (217, 148, 30), (212, 22, 8)];
 
     pub fn style_for(&self) -> Style {
-        // Create styles for each severity level
-        let styles = Self::COLORS
+        let styles = Self::COLOURS
             .iter()
             .map(|(r, g, b)| {
                 Style::default()
@@ -28,10 +23,10 @@ impl Severity {
             .collect::<Vec<Style>>();
 
         *match self {
-            Severity::Low => &styles[0],      // Pink
-            Severity::Medium => &styles[1],   // Green
-            Severity::High => &styles[2],     // Orange
-            Severity::Critical => &styles[3], //Red
+            Severity::Low => &styles[0],
+            Severity::Medium => &styles[1],
+            Severity::High => &styles[2],
+            Severity::Critical => &styles[3],
         }
     }
 }
@@ -41,12 +36,10 @@ pub fn calculate_severity<N>(n: N) -> Severity
 where
     N: Into<f64>,
 {
-    let clamped_n = n.into().clamp(0.0, 1.0);
-
-    match clamped_n {
-        _ if clamped_n < 0.40 => Severity::Low,
-        _ if clamped_n < 0.70 => Severity::Medium,
-        _ if clamped_n < 0.80 => Severity::High,
+    match n.into().clamp(0.0, 1.0) {
+        x if x < 0.40 => Severity::Low,
+        x if x < 0.70 => Severity::Medium,
+        x if x < 0.80 => Severity::High,
         _ => Severity::Critical,
     }
 }

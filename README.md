@@ -107,7 +107,7 @@ To build `nvtop` from the source code, you can follow these steps:
 
 1. After building, you can find the `nvtop` executable in the `target/release/` directory.
 
-#### Install build artifact
+#### Install build artefact
 
 To make `nvtop` easily accessible from the command line, you can copy the executable to a directory in your system's `PATH`. For example, you can copy it to `/usr/local/bin/`:
 

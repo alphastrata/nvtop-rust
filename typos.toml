@@ -1,0 +1,14 @@
+# Ratatui types (`Color`, `Alignment::Center`), serde derive names, and the
+# NVML API plus serialised telemetry keys (a published wire format).
+[default.extend-words]
+# `<center>` HTML element in the README
+center = "center"
+
+[default.extend-identifiers]
+Color     = "Color"
+underline_color = "underline_color"
+Center    = "Center"
+Serialize = "Serialize"
+utilization_rates      = "utilization_rates"
+gpu_utilization_pct    = "gpu_utilization_pct"
+memory_utilization_pct = "memory_utilization_pct"
